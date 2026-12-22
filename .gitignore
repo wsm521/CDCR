@@ -221,3 +221,25 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Reproduction inputs, upstream dependencies and generated artifacts
+/data/
+/vendor/
+/runs/
+/weights/
+/packages/
+/checkpoints/
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.npz
+*.npy
+*.safetensors
+*.tar*
+*.zip
+*.csv
+*.log
+*.pdf
+.DS_Store
+.vscode/

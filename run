@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=1
+py="${CRACK_PYTHON:-$(command -v python3)}"
+[[ -x "$py" ]] || { echo 'Set CRACK_PYTHON to your venv python'; exit 1; }
+name="cdcr_main"
+mkdir -p runs/logs
+active() { tmux has-session -t "=$name" 2>/dev/null; }
+case "${1:-help}" in
+plan) "$py" -B -u -m crack.batch plan "${2:-auto}";;
+check) "$py" -B -m unittest discover -s tests; "$py" -B -u -m crack.batch plan auto;;
+smoke) "$py" -B -u -m crack.batch smoke "${2:-auto}";;
+fit|test|full|reference|repeat)
+  [[ "${2:-auto}" =~ ^(auto|[0-9]+(,[0-9]+)*)$ ]] || { echo 'Use auto or e.g. 0,2,4'; exit 1; }
+  [[ "${MAX_CARDS:-4}" =~ ^[1-8]$ ]] || exit 2
+  if active; then echo 'A batch is active. Use ./run follow'; exit 1;fi
+  if [[ "$1" == test && ! -e runs/main/fingerprint ]]; then echo 'Run fit first';exit 1;fi
+  log="$(mktemp "$PWD/runs/logs/${1}_XXXXXXXX")"
+  tmux new-session -d -e "CRACK_PYTHON=$py" -e "CDCR_BACKBONES=${CDCR_BACKBONES:-cmc,scseg,mixer,unet}" -s "$name" -c "$PWD" "exec env MAX_CARDS=${MAX_CARDS:-4} bash ./run worker '$1' '${2:-auto}' > '$log' 2>&1"
+  ln -sfn "$log" runs/logs/current
+  echo 'Background batch started. Ctrl+C leaves the job running.'
+  ./run follow;;
+worker)
+  exec 9>runs/logs/worker.lock
+  flock -n 9 || { echo 'Another batch is running';exit 1; }
+  echo "start $2 $(date)"
+  rc=0
+  "$py" -B -u -m crack.batch "$2" "$3" || rc=$?
+  echo "$2 exit=$rc $(date)"
+  exit "$rc";;
+status)
+  if active;then echo 'running';else echo 'idle';fi
+  nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv
+  if [[ -e runs/logs/current ]];then tail -n 12 runs/logs/current;fi;;
+follow)
+  f="$(readlink -f runs/logs/current)"
+  [[ -f "$f" ]] || { echo 'No run yet';exit 1; }
+  pid=$(tmux list-panes -t "=$name:" -F '#{pane_pid}' 2>/dev/null | head -1) || pid=
+  if [[ "$pid" ]];then tail --pid="$pid" -n 25 -f "$f";else tail -n 25 "$f";fi
+  grep -q 'exit=0 ' "$f";;
+*) echo './run plan | check | fit [auto|0,1] | test | full | status | follow | repeat | reference | smoke';;
+esac

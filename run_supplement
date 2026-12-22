@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD"
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=2 NUMEXPR_NUM_THREADS=1
+py="${CRACK_PYTHON:-$(command -v python3)}"
+out=runs/cdcr_supplement
+session=cdcr_supplement
+active() { tmux has-session -t "=$session" 2>/dev/null; }
+case "${1:-help}" in
+check)
+    CUDA_VISIBLE_DEVICES='' "$py" -B -m unittest discover -s tests_supplement
+    "$py" -Bu -m supplement.batch check auto;;
+smoke|plan)
+    "$py" -Bu -m supplement.batch "$1" "${2:-auto}";;
+full)
+    spec="${2:-auto}"
+    cap="${MAX_CARDS:-4}"
+    [[ "$spec" =~ ^(auto|[0-9]+(,[0-9]+)*)$ && "$cap" =~ ^[1-4]$ ]] || { echo 'Use auto or 2,3,4 and MAX_CARDS=1..4'; exit 2; }
+    if active; then echo 'Batch active. Reconnecting.'; exec ./run_supplement follow; fi
+    [[ -x "$py" ]] || { echo "Missing Python environment $py"; exit 2; }
+    command -v flock >/dev/null
+    mkdir -p "$out/logs"
+    log="$(mktemp "$PWD/$out/logs/batch_XXXXXXXX")"
+    tmux new-session -d -e "CRACK_PYTHON=$py" -s "$session" -c "$PWD" "exec env MAX_CARDS=$cap bash ./run_supplement worker $spec > '$log' 2>&1"
+    ln -sfn "$log" "$out/current"
+    echo 'CDCR batch in tmux. Ctrl+C stops following only.'
+    exec ./run_supplement follow;;
+worker)
+    exec 9>"$out/worker.lock"
+    flock -n 9 || { echo 'Another batch is active'; exit 1; }
+    echo "start full $(date)"
+    rc=0
+    "$py" -Bu -m supplement.batch full "$2" || rc=$?
+    echo "full exit=$rc $(date)"
+    exit "$rc";;
+report)
+    exec 9>"$out/worker.lock"
+    flock -n 9 || { echo 'Wait for the current batch'; exit 1; }
+    "$py" -Bu -m supplement.batch report;;
+status)
+    if active; then echo running; else echo idle; fi
+    nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv
+    if [[ -e "$out/current" ]]; then tail -n 28 "$out/current"; fi;;
+follow)
+    [[ -e "$out/current" ]] || { echo 'No batch log yet'; exit 1; }
+    f="$(readlink -f "$out/current")"
+    pid=$(tmux list-panes -t "=$session:" -F '#{pane_pid}' 2>/dev/null | head -1) || pid=
+    if [[ "$pid" ]]; then tail --pid="$pid" -n 30 -f "$f"; else tail -n 30 "$f"; fi
+    grep -q '^full exit=0 ' "$f";;
+*) echo './run_supplement check | plan | smoke [auto|cpu|GPU] | full [auto|GPU list] | status | follow | report'
+   [[ "${1:-help}" == help ]] || exit 2;;
+esac

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD"
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=2 NUMEXPR_NUM_THREADS=1
+py="${CRACK_PYTHON:-$(command -v python3)}"
+out=runs/cdcr_hyst
+session=cdcr_hyst
+active() { tmux has-session -t "=$session" 2>/dev/null; }
+case "${1:-help}" in
+check)
+    CUDA_VISIBLE_DEVICES='' "$py" -B -m unittest discover -s tests_hyst
+    "$py" -Bu -m cdcr_hyst.batch check auto;;
+plan|smoke)
+    "$py" -Bu -m cdcr_hyst.batch "$1" "${2:-auto}";;
+full)
+    spec="${2:-auto}"
+    [[ "$spec" =~ ^(auto|[0-9]+(,[0-9]+)*)$ ]] || { echo 'Use auto or GPU list'; exit 2; }
+    if active; then echo 'Already running. Following existing job.'; exec ./run_hyst follow; fi
+    [[ -x "$py" ]] || { echo "Python missing $py"; exit 1; }
+    command -v flock >/dev/null
+    mkdir -p "$out/logs"
+    log="$(mktemp "$PWD/$out/logs/batch_XXXXXXXX")"
+    tmux new-session -d -e "CRACK_PYTHON=$py" -s "$session" -c "$PWD" "exec bash ./run_hyst worker $spec > '$log' 2>&1"
+    ln -sfn "$log" "$out/current"
+    echo 'CDCR + hysteresis started. Ctrl+C stops following only.'
+    exec ./run_hyst follow;;
+worker)
+    exec 9>"$out/worker.lock"
+    flock -n 9 || { echo 'Another evaluation is active'; exit 1; }
+    echo "start full $(date)"
+    rc=0
+    "$py" -Bu -m cdcr_hyst.batch full "$2" || rc=$?
+    echo "full exit=$rc $(date)"
+    exit "$rc";;
+report)
+    [[ -f "$out/protocol.json" ]] || { echo 'No run yet'; exit 1; }
+    exec 9>"$out/worker.lock"
+    flock -n 9 || { echo 'Wait for the batch to finish'; exit 1; }
+    "$py" -Bu -m cdcr_hyst.batch report;;
+status)
+    if active; then echo running; else echo idle; fi
+    if [[ -e "$out/current" ]]; then tail -n 24 "$out/current"; fi;;
+follow)
+    [[ -e "$out/current" ]] || { echo 'No log yet'; exit 1; }
+    f="$(readlink -f "$out/current")"
+    pid=$(tmux list-panes -t "=$session:" -F '#{pane_pid}' 2>/dev/null | head -1) || pid=
+    if [[ "$pid" ]]; then tail --pid="$pid" -n 28 -f "$f"; else tail -n 28 "$f"; fi
+    grep -q '^full exit=0 ' "$f";;
+*) echo './run_hyst check | plan | smoke [auto|cpu|GPU] | full [auto|GPU list] | status | follow | report'
+   [[ "${1:-help}" == help ]] || exit 2;;
+esac
