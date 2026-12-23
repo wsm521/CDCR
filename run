@@ -18,7 +18,12 @@ fit|test|full|reference|repeat)
   if active; then echo 'A batch is active. Use ./run follow'; exit 1;fi
   if [[ "$1" == test && ! -e runs/main/fingerprint ]]; then echo 'Run fit first';exit 1;fi
   log="$(mktemp "$PWD/runs/logs/${1}_XXXXXXXX")"
-  tmux new-session -d -e "CRACK_PYTHON=$py" -e "CDCR_BACKBONES=${CDCR_BACKBONES:-cmc,scseg,mixer,unet}" -s "$name" -c "$PWD" "exec env MAX_CARDS=${MAX_CARDS:-4} bash ./run worker '$1' '${2:-auto}' > '$log' 2>&1"
+  # A running tmux server may have inherited a different GPU mask.
+  unset_cuda=''
+  [[ ${CUDA_VISIBLE_DEVICES+x} ]] || unset_cuda='-u CUDA_VISIBLE_DEVICES'
+  tmux new-session -d -e "CRACK_PYTHON=$py" -e "CDCR_BACKBONES=${CDCR_BACKBONES:-cmc,scseg,mixer,unet}" \
+    -e "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-}" -e "CDCR_LOG=$log" -s "$name" -c "$PWD" \
+    "exec env $unset_cuda MAX_CARDS=${MAX_CARDS:-4} bash ./run worker '$1' '${2:-auto}' > \"\$CDCR_LOG\" 2>&1"
   ln -sfn "$log" runs/logs/current
   echo 'Background batch started. Ctrl+C leaves the job running.'
   ./run follow;;
@@ -39,6 +44,12 @@ follow)
   [[ -f "$f" ]] || { echo 'No run yet';exit 1; }
   pid=$(tmux list-panes -t "=$name:" -F '#{pane_pid}' 2>/dev/null | head -1) || pid=
   if [[ "$pid" ]];then tail --pid="$pid" -n 25 -f "$f";else tail -n 25 "$f";fi
-  grep -q 'exit=0 ' "$f";;
+  last=$(tail -n 1 "$f")
+  end='^(fit|test|full|reference|repeat) exit=(0|[1-9][0-9]{0,2})( |$)'
+  if [[ $last =~ $end ]] && (( BASH_REMATCH[2] <= 255 )); then
+    exit "${BASH_REMATCH[2]}"
+  fi
+  echo 'Missing final batch exit status' >&2
+  exit 1;;
 *) echo './run plan | check | fit [auto|0,1] | test | full | status | follow | repeat | reference | smoke';;
 esac

@@ -1,10 +1,11 @@
 """Training, full-resolution inference and feature caches."""
-import importlib, json, random, os, time
+import hashlib, importlib, json, random, os, time
 from pathlib import Path
 import numpy as np
 import cv2
 import torch
 from torch.utils.data import DataLoader
+from .integrity import checksum, map_receipt
 from .data import read, TrainImages, grid, augment, crop_pair, predict, materialize, TILE
 from .structure import Refiner, HALO, features, refine_loss, segment_loss
 
@@ -126,17 +127,45 @@ def cached(r, cache):
     return z.astype("float32", copy=False)
 
 
+def producer(net, stride):
+    """Include learned tensors and buffers, not a mutable checkpoint filename."""
+    h = hashlib.sha256()
+    name = type(net).__module__ + "." + type(net).__qualname__
+    for key, tensor in net.state_dict().items():
+        h.update(repr((key, tensor.dtype, tuple(tensor.shape))).encode())
+        h.update(tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+    return dict(model=name, weights=h.hexdigest(), stride=stride, tile=TILE)
+
+
 def cache_logits(net, rows, cache, device, stride=TILE):
+    if net.training:
+        raise ValueError("Use eval() before caching backbone predictions")
+    tag = cache / "_producer.json"
+    current = producer(net, stride)
+    if tag.exists():
+        if json.loads(tag.read_text()) != current:
+            raise RuntimeError(f"Different model or stride for {cache}. Use a fresh cache.")
+    elif any(cache.rglob("*.npy")):
+        raise RuntimeError(f"Unverified legacy maps in {cache}. Use a fresh cache.")
+    else:
+        save(current, tag)
+    producer_hash = checksum(tag)
     t = time.time()
     for i, r in enumerate(rows, 1):
         dst = materialize(r, cache)
-        if not dst.exists():
+        receipt = dst.with_suffix(".sha256")
+        if dst.is_file() and receipt.is_file():
+            if map_receipt(dst, producer_hash, r) != receipt.read_text().strip():
+                raise RuntimeError(f"Cached logits have changed: {dst}")
+        else:
             dst.parent.mkdir(exist_ok=True, parents=True)
             z = predict(net, read(r)[0], device, stride)
             tmp = dst.with_suffix(".part")
             with tmp.open("wb") as f:
                 np.save(f, z, allow_pickle=False)
             tmp.replace(dst)
+            tmp.write_text(map_receipt(dst, producer_hash, r) + "\n")
+            tmp.replace(receipt)
         if i == 1 or not i % 25 or i == len(rows):
             print(
                 f"{cache.name} {r['ds']} {r['split']} logits {i}/{len(rows)}  {time.time()-t:.1f}s",

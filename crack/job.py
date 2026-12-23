@@ -4,6 +4,7 @@ import argparse, time, json
 import torch
 from .engine import build, train, seed_all, save, cache_logits, fit_head, weight
 from .data import subset
+from .integrity import completed, stage_files
 from .evaluate import evaluate
 
 
@@ -14,11 +15,16 @@ def launch(root, stage, source, kind, seed):
     dst = root / f"{source}_{kind}_{seed}"
     dst.mkdir(exist_ok=True, parents=True)
     flag = dst / ("fit_done.json" if stage == "fit" else stage + ".json")
-    if flag.exists():
-        return
     start = time.time()
     tr = subset(source, "train", smoke)
     va = subset(source, "val", smoke)
+    splits = {"train": tr, "val": va}
+    if stage == "test":
+        if not completed(dst, "fit", source, kind, seed, splits):
+            raise RuntimeError("Complete ./run fit before testing")
+        splits["test"] = subset(source, "test")
+    if completed(dst, stage, source, kind, seed, splits):
+        return
     target = kind.removeprefix("ref_")
     epochs = 1 if smoke else (30 if source == "crack500" else 50)
     print("stage", stage, source, kind, seed, "training/val", len(tr), len(va), flush=True)
@@ -88,8 +94,7 @@ def launch(root, stage, source, kind, seed):
                 evaluate("overlap", None, folder, rows, device, file, lock, topo=(which == source))
 
     if stage == "test":
-        assert (dst / "fit_done.json").exists()
-        run_rows(source, subset(source, "test"), True)
+        run_rows(source, splits["test"], True)
     else:
         run_rows("validation", va)
     record = dict(
@@ -106,8 +111,7 @@ def launch(root, stage, source, kind, seed):
         if "full" in heads
         else 0,
     )
-    if stage == "fit":
-        flag = dst / "fit_done.json"
+    record["files"] = stage_files(dst, stage, source, kind, splits)
     save(record, flag)
     print("DONE", record, flush=True)
 

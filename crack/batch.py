@@ -2,6 +2,8 @@
 import csv, time, os, sys, json, subprocess, hashlib, shutil, signal, tempfile
 from pathlib import Path
 from collections import Counter
+from functools import lru_cache
+from .integrity import checksum, completed
 
 PROJECT = Path(__file__).resolve().parents[1]
 SUPPORTED = ("cmc", "scseg", "mixer", "unet")
@@ -19,6 +21,12 @@ def digest():
     for f in paths:
         h.update(str(f).encode())
         h.update(f.read_bytes())
+    # A shifted mask can have the same foreground count as the original.
+    with paths[0].open() as f:
+        for row in csv.DictReader(f):
+            for ext in (".jpg", ".png"):
+                path = Path("data/ready") / (row["key"] + ext)
+                h.update(checksum(path).encode())
     return h.hexdigest()
 
 
@@ -28,22 +36,46 @@ def gpu_lines(*opts):
     ).splitlines()
 
 
+@lru_cache(maxsize=8)
+def _runtime_uuids(mask, order):
+    # CUDA ordinals need not be nvidia-smi indices. Resolve the caller's actual
+    # visible devices in a short-lived process before selecting worker UUIDs.
+    code = (
+        "import torch; "
+        "print(*(torch.cuda.get_device_properties(i).uuid "
+        "for i in range(torch.cuda.device_count())))"
+    )
+    return set(subprocess.check_output([sys.executable, "-c", code], text=True).split())
+
+
 def free(spec):
     busy = {v.strip() for v in gpu_lines("--query-compute-apps=gpu_uuid")}
-    good = {}
+    cards = {}
     for line in gpu_lines("--query-gpu=index,uuid,memory.free,utilization.gpu"):
         a, u, m, v = [s.strip() for s in line.split(",")]
-        if (
-            (spec == "auto" or a in spec.split(","))
-            and u not in busy
-            and int(m) >= 21500
-            and int(v) <= 4
-        ):
-            good[a] = u
-    return good
+        cards[a] = (u, m, v)
+    allowed = set(cards)
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is not None:
+        if not mask.strip() or mask.strip() == "-1":
+            raise ValueError("CUDA_VISIBLE_DEVICES disables GPU access")
+        visible = _runtime_uuids(mask, os.environ.get("CUDA_DEVICE_ORDER"))
+        allowed = {
+            i
+            for i, (uid, _, _) in cards.items()
+            if uid in visible or uid.removeprefix("GPU-") in visible
+        }
+    requested = allowed if spec == "auto" else set(spec.split(","))
+    if not requested or not requested <= allowed:
+        raise ValueError(f"Unavailable GPU selection {spec!r}. Visible indices: {sorted(allowed)}")
+    return {
+        i: u
+        for i, (u, memory, usage) in cards.items()
+        if i in requested and u not in busy and int(memory) >= 21500 and int(usage) <= 4
+    }
 
 
-def check():
+def check(stamp):
     names = Counter()
     with open("data/index.csv") as f:
         for r in csv.DictReader(f):
@@ -63,9 +95,7 @@ def check():
         }
     ), names
     print("Source-level inventory", names)
-    print(
-        "Source fingerprint", digest(), "free GiB", round(shutil.disk_usage(".").free / 2**30, 1)
-    )
+    print("Source fingerprint", stamp, "free GiB", round(shutil.disk_usage(".").free / 2**30, 1))
 
 
 def summarize(root):
@@ -103,12 +133,15 @@ def launch(root, stage, spec, seeds):
         tasks = [("crack500" if k == "mixer" else "deepcrack", k, 17) for k in KINDS]
     if stage == "reference":
         tasks = [(d, k, 17) for d in SOURCES for k in ["ref_mixer", "ref_scseg"]]
-    if stage == "test":
-        for d, k, s in tasks:
-            if not (root / f"{d}_{k}_{s}/fit_done.json").is_file():
-                raise RuntimeError("Complete ./run fit first")
-    flag = "fit_done.json" if stage == "fit" else stage + ".json"
-    pending = [t for t in tasks if not (root / ("%s_%s_%d" % t) / flag).exists()]
+
+    def verified(task, check_fit=True):
+        source, kind, seed = task
+        folder = root / ("%s_%s_%d" % task)
+        if stage == "test" and check_fit and not completed(folder, "fit", source, kind, seed):
+            raise RuntimeError("Complete ./run fit first")
+        return completed(folder, stage, source, kind, seed)
+
+    pending = [task for task in tasks if not verified(task)]
     active = {}
     failures = []
     cap = int(os.environ.get("MAX_CARDS", "4")) if stage != "smoke" else 1
@@ -124,7 +157,7 @@ def launch(root, stage, spec, seeds):
                     continue
                 handle.close()
                 del active[a]
-                ok = (root / ("%s_%s_%d" % task) / flag).is_file()
+                ok = rc == 0 and verified(task, check_fit=False)
                 print(f"GPU {a} finished {task} exit={rc} verified={ok}", flush=True)
                 if rc or not ok:
                     print(log.read_text()[-1400:], flush=True)
@@ -176,14 +209,14 @@ def launch(root, stage, spec, seeds):
                 p.terminate()
             p.wait()
             h.close()
+    if failures:
+        raise RuntimeError("Incomplete jobs, inspect logs before resuming: " + str(failures))
     n = summarize(root)
+    if not n:
+        raise RuntimeError("No metrics to summarize")
     from .report import paired
 
     print("Paired statistic rows", paired(root), flush=True)
-    if failures:
-        raise RuntimeError("Failed jobs, inspect logs then resume: " + str(failures))
-    for task in tasks:
-        assert (root / ("%s_%s_%d" % task) / flag).exists()
     print(f"{stage} verified {len(tasks)}/{len(tasks)}  {n} metric rows", flush=True)
 
 
@@ -192,11 +225,11 @@ def main():
     mode, spec = sys.argv[1:3]
     if spec != "auto" and not all(i.isdigit() for i in spec.split(",")):
         raise ValueError("auto or comma-separated card indices")
-    check()
+    stamp = digest()
+    check(stamp)
     if mode == "plan":
         print("Available cards now", list(free(spec)))
         return
-    stamp = digest()
     if mode == "smoke":
         Path("runs").mkdir(exist_ok=True)
         root = Path(tempfile.mkdtemp(prefix="smoke_", dir="runs"))
@@ -208,14 +241,20 @@ def main():
     lock = root / "fingerprint"
     if lock.exists() and lock.read_text() != stamp:
         raise RuntimeError("code or data changed; do not mix results in " + str(root))
-    lock.write_text(stamp)
+    if not lock.exists():
+        if any(p.is_dir() for p in root.glob("*_*_*")):
+            raise RuntimeError(
+                f"Missing run fingerprint under {root}. Use a fresh output directory."
+            )
+        lock.write_text(stamp)
     print("OUTPUT", root, flush=True)
     if shutil.disk_usage(".").free < (10 if mode == "smoke" else 100) * 2**30:
         raise RuntimeError("insufficient storage")
     seeds = [17] if mode != "repeat" else [29, 43]
     for stage in ["fit", "test"] if mode in ["full", "repeat"] else [mode]:
         launch(root, stage, spec, seeds)
-    assert digest() == stamp
+    if digest() != stamp:
+        raise RuntimeError("Source files or data changed during the run")
     print(mode, "completed", root / "summary.csv", flush=True)
 
 

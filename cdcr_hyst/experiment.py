@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 
+from crack.integrity import map_digest
 from crack.engine import save, seed_all
 from crack.evaluate import hysteresis, seam
 from crack.measure import calibrate as dice_cutoff, score
@@ -150,20 +151,13 @@ def inventory(ds, seed):
         if sha(model / file) != locked["weights"][key]:
             raise RuntimeError("Wrong weights: " + str(model / file))
     _, val, test = parent.get_splits(ds)
-    meta = []
-    for r in val + test:
-        path = model / "maps" / (r["key"] + ".npy")
-        st = path.stat()
-        if not st.st_size:
-            raise ValueError("Missing cached map")
-        meta.append([r["key"], st.st_size, st.st_mtime_ns])
     info = dict(
         dataset=ds,
         seed=seed,
         done=sha(src / "done.json"),
         model_dir=str(model),
         weights={k: locked["weights"][k] for k in ("backbone", "full")},
-        maps=meta,
+        maps=map_digest(model / "maps", val + test),
     )
     return info, locked, model, src, val, test
 

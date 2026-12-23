@@ -1,7 +1,8 @@
 """Normalize mask polarity and build deterministic source-level splits. No model outputs."""
 import hashlib, io, csv, re
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import Path as ZipPath, ZipFile
 import numpy as np
 from PIL import Image
 from collections import Counter
@@ -9,6 +10,7 @@ from collections import Counter
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data/raw"
 OUT = ROOT / "data/ready"
+CRACK500_COUNTS = {"train": 250, "val": 50, "test": 200}
 
 
 def read(b, mode):
@@ -39,6 +41,65 @@ def put(rows, ds, split, k, x, mask):
     )
 
 
+@contextmanager
+def crack500_folders(root):
+    """Open the original split archives or the Kaggle v1 tree, zipped or extracted."""
+    archives = {s: root / f"{s}data.zip" for s in CRACK500_COUNTS}
+    with ExitStack() as stack:
+        if all(p.is_file() for p in archives.values()):
+            yield {
+                s: ZipPath(stack.enter_context(ZipFile(p))) / f"{s}data"
+                for s, p in archives.items()
+            }
+            return
+
+        def mirror(base):
+            return {s: base / "CRACK500" / f"{s}data" / f"{s}data" for s in CRACK500_COUNTS}
+
+        folders = mirror(root)
+        if not all(p.is_dir() for p in folders.values()):
+            candidates = []
+            for path in sorted(root.glob("*.zip")):
+                if path.name.startswith("."):
+                    continue
+                folders = mirror(ZipPath(stack.enter_context(ZipFile(path))))
+                if all(p.is_dir() for p in folders.values()):
+                    candidates.append(folders)
+            if len(candidates) != 1:
+                raise ValueError(
+                    f"Expected one Kaggle v1 ZIP or extracted CRACK500/{{split}}data/"
+                    f"{{split}}data/ tree, or three *data.zip files under {root}"
+                )
+            folders = candidates[0]
+        yield folders
+
+
+def crack500_pairs(folder, expected):
+    """Match only direct children of a full-image folder, before exclusions."""
+    images, masks = {}, {}
+    if not folder.is_dir():
+        raise ValueError(f"Missing full-image folder {folder}")
+    for item in folder.iterdir():
+        name = item.name
+        if name.startswith(".") or not item.is_file():
+            continue
+        if name.lower().endswith(".jpg"):
+            target, key = images, name[:-4]
+        elif name.endswith("_mask.png"):
+            target, key = masks, name.removesuffix("_mask.png")
+        else:
+            continue
+        if key in target:
+            raise ValueError(f"Duplicate CRACK500 member for {key} in {folder}")
+        target[key] = item
+    if images.keys() != masks.keys():
+        missing = sorted(images.keys() ^ masks.keys())
+        raise ValueError(f"Unpaired CRACK500 images or masks in {folder}: {missing[:5]}")
+    if len(images) != expected:
+        raise ValueError(f"Expected {expected} full-image pairs in {folder}, got {len(images)}")
+    return [(k, images[k], masks[k]) for k in sorted(images)]
+
+
 def main():
     rows = []
     p = RAW / "crack500"
@@ -64,25 +125,16 @@ def main():
         "20160326_150319": 90,
         "20160330_170428": 90,
     }
-    for split, expected in [("train", 250), ("val", 50), ("test", 200)]:
-        with ZipFile(p / (split + "data.zip")) as z:
-            files = sorted(
-                f
-                for f in z.namelist()
-                if f.startswith(split + "data/")
-                and f.lower().endswith(".jpg")
-                and not Path(f).name.startswith(".")
-            )
-            assert len(files) == expected, (split, len(files))
-            for f in files:
-                k = Path(f).stem
+    with crack500_folders(p) as folders:
+        for split, expected in CRACK500_COUNTS.items():
+            for k, image, label in crack500_pairs(folders[split], expected):
                 if k in excl[split]:
                     continue
-                mask = read(z.read(f[:-4] + "_mask.png"), "L") > 0
+                mask = read(label.read_bytes(), "L") > 0
                 if split == "train" and k in rot:
                     mask = np.rot90(mask, -rot[k] // 90)
-                put(rows, "crack500", split, k, z.read(f), mask)
-        print("prepared", split, Counter(x["split"] for x in rows), flush=True)
+                put(rows, "crack500", split, k, image.read_bytes(), mask)
+            print("prepared", split, Counter(x["split"] for x in rows), flush=True)
     with ZipFile(RAW / "deepcrack/DeepCrack.zip") as z:
 
         def files(split):

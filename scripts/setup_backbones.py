@@ -10,6 +10,9 @@ import hashlib
 import io
 import tarfile
 import tempfile
+import time
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 import textwrap
 import urllib.request
 from pathlib import Path
@@ -57,8 +60,17 @@ MODEL_FILES = {
 
 
 def download(url, expected):
-    with urllib.request.urlopen(url, timeout=90) as response:
-        data = response.read()
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=90) as response:
+                data = response.read()
+            break
+        except (HTTPError, URLError, ConnectionError, TimeoutError, IncompleteRead) as exc:
+            if isinstance(exc, HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError(f"SHA-256 mismatch for {url}")
     return data

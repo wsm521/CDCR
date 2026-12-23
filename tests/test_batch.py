@@ -2,7 +2,6 @@
 import tempfile, unittest, contextlib, io
 from pathlib import Path
 from unittest.mock import patch
-from types import SimpleNamespace
 import json, numpy as np, torch
 from crack import job, engine, evaluate, data
 from crack.batch import summarize
@@ -77,6 +76,27 @@ class DryBatch(unittest.TestCase):
             self.assertEqual(
                 {p.parent.name for p in out.glob("*/full.json")}, {"validation", "crack500"}
             )
+
+            # A marker alone must not hide missing output, changed weights or a
+            # replacement score file after a successful end-to-end run.
+            with patch.object(job, "subset", rows):
+                for artifact in [
+                    "full.pt",
+                    "validation/base.json",
+                    "crack500/full.json",
+                    "maps/crack500/test/stub.npy",
+                    "test.json",
+                ]:
+                    path = out / artifact
+                    raw = path.read_bytes()
+                    path.unlink()
+                    if artifact != "test.json":
+                        with self.assertRaises(RuntimeError, msg=artifact):
+                            job.launch(root, "test", "crack500", "mixer", 17)
+                    path.write_bytes(b"not-json" if artifact == "test.json" else raw + b" ")
+                    with self.assertRaises(RuntimeError, msg=artifact):
+                        job.launch(root, "test", "crack500", "mixer", 17)
+                    path.write_bytes(raw)
 
 
 if __name__ == "__main__":

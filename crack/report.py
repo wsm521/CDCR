@@ -1,5 +1,5 @@
-"""Paired resampling at the source-image level, separately per seed and source."""
-import csv, json, sys
+"""Paired bootstrap by image on CRACK500 and by source group on DeepCrack."""
+import csv, json, re, sys
 from pathlib import Path
 import numpy as np
 
@@ -12,9 +12,24 @@ def aggregate(x):
     return np.divide(num, den, out=np.full_like(num, np.nan, dtype=np.float64), where=den > 0)
 
 
-def values(data, op):
+def _weights(dataset, keys):
+    if dataset == "deepcrack":
+        sources = [re.sub(r"-\d+$", "", Path(k).stem) for k in keys]
+        groups, ids = np.unique(sources, return_inverse=True)
+        n = len(groups)
+    else:
+        n = len(keys)
+        ids = np.arange(n)
+    draws = np.random.default_rng(20261219).multinomial(n, np.full(n, 1 / n), size=2000)
+    return ids, np.vstack((np.ones(n, dtype=np.int64), draws))
+
+
+def _scores(data, op, ids, weights):
     fields = "tp fp fn tile_tp tile_fp tile_fn tile_tn seam_tp seam_fp seam_fn".split()
-    return np.array([[r[op][k] for k in fields] for r in data["rows"]], np.int64)
+    counts = np.array([[r[op][k] for k in fields] for r in data["rows"]], np.int64)
+    grouped = np.zeros((weights.shape[1], len(fields)), np.int64)
+    np.add.at(grouped, ids, counts)
+    return aggregate(weights @ grouped)
 
 
 def paired(root):
@@ -22,25 +37,26 @@ def paired(root):
     for path in sorted(root.glob("*_*_*/*/full.json")):
         folder = path.parent
         a = json.loads(path.read_text())
+        keys = [r["key"] for r in a["rows"]]
+        if not keys or len(keys) != len(set(keys)):
+            raise ValueError(f"Empty or duplicate image keys in {path}")
+        ids, weights = _weights(a["dataset"], keys)
+        full = {
+            op: _scores(a, op, ids, weights) for op in ("threshold", "lowfp") if op in a["summary"]
+        }
         for f in sorted(folder.glob("*.json")):
             if f == path:
                 continue
             b = json.loads(f.read_text())
-            if [r["key"] for r in a["rows"]] != [r["key"] for r in b["rows"]]:
-                raise ValueError(f)
-            n = len(a["rows"])
-            for op in ("threshold", "lowfp"):
-                if op not in a["summary"] or op not in b["summary"]:
+            if (a["dataset"], a["split"]) != (b["dataset"], b["split"]) or keys != [
+                r["key"] for r in b["rows"]
+            ]:
+                raise ValueError(f"Unpaired data in {f}")
+            for op, scores in full.items():
+                if op not in b["summary"]:
                     continue
-                va = values(a, op)
-                vb = values(b, op)
-
-                def diff(w):
-                    return aggregate(w @ va) - aggregate(w @ vb)
-
-                delta = diff(np.ones(n, dtype=np.int64))
-                w = np.random.default_rng(20261219).multinomial(n, np.full(n, 1 / n), size=2000)
-                bt = diff(w)
+                diff = scores - _scores(b, op, ids, weights)
+                delta, bt = diff[0], diff[1:]
                 for k, metric in enumerate(
                     ["dice", "recall", "tile_recall", "tile_fpr", "seam_dice"]
                 ):
@@ -53,7 +69,8 @@ def paired(root):
                             job=folder.parent.name,
                             split=a["split"],
                             dataset=a["dataset"],
-                            n=n,
+                            n=len(keys),
+                            groups=weights.shape[1],
                             comparison="full-" + b["mode"],
                             op=op,
                             metric=metric,

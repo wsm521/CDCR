@@ -18,6 +18,8 @@ from .report import generate
 
 def protocol():
     source = parent.OUT / "inputs.json"
+    if not source.is_file():
+        raise RuntimeError("Missing parent input manifest. Run ./run_supplement full first.")
     if read_json(source) != parent.fingerprint():
         raise RuntimeError("Parent input manifest has changed")
     files = sorted(Path("cdcr_hyst").glob("*.py")) + [Path("run_hyst")]
@@ -80,6 +82,9 @@ def check(spec):
 
 
 def smoke(spec):
+    jobs = [job for job in ORDER if (parent.OUT / parent.name(*job) / "done.json").is_file()]
+    if not jobs:
+        raise RuntimeError("No completed parent jobs for smoke. Run ./run_supplement full first.")
     if spec == "cpu":
         device = "cpu"
     else:
@@ -90,9 +95,7 @@ def smoke(spec):
         print("Smoke GPU", card[0], flush=True)
         device = "cuda"
     # This consumes only validation logits and labels. Nothing is saved.
-    for ds, seed in [("crack500", 17), ("deepcrack", 17), ("deepcrack", 29)]:
-        if not (parent.OUT / parent.name(ds, seed) / "done.json").exists():
-            continue
+    for ds, seed in jobs:
         _, _, folder, _, val, _ = inventory(ds, seed)
         seed_all(seed)
         model = load_head(folder / "full.pt", "full", device)

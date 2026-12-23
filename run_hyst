@@ -22,7 +22,12 @@ full)
     command -v flock >/dev/null
     mkdir -p "$out/logs"
     log="$(mktemp "$PWD/$out/logs/batch_XXXXXXXX")"
-    tmux new-session -d -e "CRACK_PYTHON=$py" -s "$session" -c "$PWD" "exec bash ./run_hyst worker $spec > '$log' 2>&1"
+    # A running tmux server may have inherited a different GPU mask.
+    unset_cuda=''
+    [[ ${CUDA_VISIBLE_DEVICES+x} ]] || unset_cuda='-u CUDA_VISIBLE_DEVICES'
+    tmux new-session -d -e "CRACK_PYTHON=$py" -e "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-}" \
+        -e "CDCR_LOG=$log" -s "$session" -c "$PWD" \
+        "exec env $unset_cuda bash ./run_hyst worker $spec > \"\$CDCR_LOG\" 2>&1"
     ln -sfn "$log" "$out/current"
     echo 'CDCR + hysteresis started. Ctrl+C stops following only.'
     exec ./run_hyst follow;;
@@ -47,7 +52,13 @@ follow)
     f="$(readlink -f "$out/current")"
     pid=$(tmux list-panes -t "=$session:" -F '#{pane_pid}' 2>/dev/null | head -1) || pid=
     if [[ "$pid" ]]; then tail --pid="$pid" -n 28 -f "$f"; else tail -n 28 "$f"; fi
-    grep -q '^full exit=0 ' "$f";;
+    last=$(tail -n 1 "$f")
+    end='^full exit=(0|[1-9][0-9]{0,2})( |$)'
+    if [[ $last =~ $end ]] && (( BASH_REMATCH[1] <= 255 )); then
+        exit "${BASH_REMATCH[1]}"
+    fi
+    echo 'Missing final batch exit status' >&2
+    exit 1;;
 *) echo './run_hyst check | plan | smoke [auto|cpu|GPU] | full [auto|GPU list] | status | follow | report'
    [[ "${1:-help}" == help ]] || exit 2;;
 esac

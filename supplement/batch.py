@@ -1,5 +1,4 @@
 """Bounded scheduler for the two source datasets and three paired seeds."""
-import hashlib
 from itertools import combinations
 import os
 from pathlib import Path
@@ -17,12 +16,12 @@ import scipy
 import torch
 
 from crack.batch import digest, free, gpu_lines
-from crack.data import materialize, subset
+from crack.data import subset
+from crack.integrity import completed, map_digest
 from crack.engine import build, cache_logits, save, seed_all, train
 from .experiment import (
     OLD,
     OUT,
-    ORIGINAL,
     SOURCES,
     SEEDS,
     MODES,
@@ -95,35 +94,11 @@ def fingerprint():
     )
     for ds in SOURCES:
         src = OLD / name(ds, 17)
-        record = read_json(src / "fit_done.json")
-        if (record["source"], record["seed"], record["backbone"]) != (ds, 17, "mixer"):
-            raise RuntimeError(f"Wrong original experiment at {src}")
-        inventory = hashlib.sha256()
-        for rows in get_splits(ds):
-            for r in rows:
-                for f in (
-                    materialize(r, src / "maps"),
-                    *(Path("data/ready") / (r["key"] + ext) for ext in (".png", ".jpg")),
-                ):
-                    s = f.stat()
-                    if s.st_size == 0:
-                        raise ValueError(f"Empty source {f}")
-                    inventory.update(f"{f} {s.st_size} {s.st_mtime_ns}\n".encode())
-        artifacts = [
-            src / n
-            for n in (
-                "best.pt",
-                "local.pt",
-                "full.pt",
-                "direction.pt",
-                "test.json",
-                "fit_done.json",
-            )
-        ]
-        artifacts += [src / k / (m + ".json") for k in ("validation", ds) for m in ORIGINAL]
-        manifest[ds] = dict(
-            inventory=inventory.hexdigest(), sha256={str(p): sha(p) for p in artifacts}
-        )
+        splits = dict(zip(PHASES, get_splits(ds)))
+        for stage in ("fit", "test"):
+            if not completed(src, stage, ds, "mixer", 17, splits):
+                raise RuntimeError(f"Missing main {stage} at {src}")
+        manifest[ds] = {p: sha(src / p) for p in ("fit_done.json", "test.json")}
     return manifest
 
 
@@ -135,7 +110,11 @@ def files_for_job(dst, seed):
             for n in ("backbone.json", "best.pt", "fit.json", "local.pt", "full.pt", "direction.pt")
         )
     out.extend(dst / k / (m + ".json") for k in ("validation", "test") for m in MODES)
-    return {str(f.relative_to(dst)): sha(f) for f in out}
+    files = {str(f.relative_to(dst)): sha(f) for f in out}
+    if seed != 17:
+        ds = dst.name.split("_mixer_")[0]
+        files["maps"] = map_digest(dst / "maps", [r for part in get_splits(ds) for r in part])
+    return files
 
 
 def done(ds, seed):
